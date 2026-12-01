@@ -173,6 +173,10 @@ string_enum! {
         Api = "api",
         /// With the SocialMCP CLI.
         Cli = "cli",
+        /// From the SocialMCP n8n node.
+        N8n = "n8n",
+        /// From the SocialMCP Make app.
+        Make = "make",
         /// In the dashboard.
         Dashboard = "dashboard",
     }
