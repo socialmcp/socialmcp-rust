@@ -83,7 +83,7 @@ impl fmt::Debug for Client {
 ///     .build()?;
 /// # Ok(()) }
 /// ```
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ClientBuilder {
     api_key: Option<String>,
     base_url: Option<String>,
@@ -91,6 +91,19 @@ pub struct ClientBuilder {
     max_retries: Option<u32>,
     headers: HeaderMap,
     http: Option<reqwest::Client>,
+}
+
+impl fmt::Debug for ClientBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientBuilder")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .field("max_retries", &self.max_retries)
+            .field("headers", &self.headers)
+            .field("http", &self.http)
+            .finish()
+    }
 }
 
 fn env(name: &str) -> Option<String> {

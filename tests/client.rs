@@ -108,6 +108,13 @@ async fn never_shows_the_key_in_debug_output() {
     let debug = format!("{client:?}");
     assert!(!debug.contains("smcp_test"), "{debug}");
     assert!(debug.contains("redacted"));
+
+    let builder = Client::builder()
+        .api_key("smcp_secret")
+        .base_url("http://localhost:1");
+    let debug = format!("{builder:?} {builder:#?}");
+    assert!(!debug.contains("smcp_secret"), "{debug}");
+    assert!(debug.contains("redacted"), "{debug}");
 }
 
 #[tokio::test]

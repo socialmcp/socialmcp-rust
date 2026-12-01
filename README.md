@@ -16,6 +16,7 @@ Post and schedule to X, LinkedIn and more from your code. Write the post once; [
 ```bash
 cargo add socialmcp
 cargo add tokio --features macros,rt-multi-thread
+cargo add futures # for TryStreamExt, to read posts().list_all()
 ```
 
 ## Get an API key
