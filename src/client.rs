@@ -600,6 +600,11 @@ mod tests {
         assert_eq!(retry_after(&h), Some(Duration::ZERO));
         h.insert("retry-after", HeaderValue::from_static("soon"));
         assert_eq!(retry_after(&h), None);
+        // Numbers that aren't finite fall back to backoff.
+        for v in ["inf", "-inf", "NaN", "infinity"] {
+            h.insert("retry-after", HeaderValue::from_static(v));
+            assert_eq!(retry_after(&h), None, "{v}");
+        }
     }
 
     #[test]

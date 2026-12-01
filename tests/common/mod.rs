@@ -65,6 +65,8 @@ pub enum Reply {
     Drop,
     /// Never answer.
     Hang,
+    /// Answer after a while.
+    After(std::time::Duration, Box<Reply>),
 }
 
 impl Reply {
@@ -207,10 +209,14 @@ impl FakeApi {
                 h
             })
         };
-        let reply = match handler {
+        let mut reply = match handler {
             Some(h) => h(&seen),
             None => Reply::error(404, "no_route", &format!("{} {}", seen.method, seen.path)),
         };
+        while let Reply::After(wait, inner) = reply {
+            tokio::time::sleep(wait).await;
+            reply = *inner;
+        }
         Ok(match reply {
             Reply::Json {
                 status,
@@ -239,6 +245,7 @@ impl FakeApi {
                 std::future::pending().await
             }
             Reply::Hang => std::future::pending().await,
+            Reply::After(..) => unreachable!(),
         })
     }
 
@@ -311,6 +318,7 @@ pub fn post(over: Value) -> Value {
         "slotAt": null,
         "splitFrom": null,
         "publishedAt": null,
+        "updatedAt": "2029-12-01T08:00:00.000Z",
         "createdVia": "api",
         "createdByAgent": null,
         "needsApproval": false,

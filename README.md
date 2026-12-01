@@ -184,6 +184,19 @@ let mut posts = client
 while let Some(post) = posts.try_next().await? {
     client.posts().retry(&post.id).await?;
 }
+
+// Catch every post that published or failed since you last checked: the least recently changed
+// come first, so keep the updated_at of the last one and pass it next time.
+let mut last_checked = socialmcp::chrono::Utc::now() - socialmcp::chrono::Duration::hours(1);
+let mut changed = client.posts().list_all(
+    PostListParams::new()
+        .updated_since(last_checked)
+        .status([PostStatus::Published, PostStatus::Partial, PostStatus::Failed]),
+);
+while let Some(post) = changed.try_next().await? {
+    println!("{} {}", post.status, post.id);
+    last_checked = post.updated_at;
+}
 ```
 
 ### Edit, cancel, delete

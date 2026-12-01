@@ -84,6 +84,8 @@ async fn live_schedules_finds_edits_cancels_and_deletes_a_post() {
         let repeat = repeat?;
         assert_eq!(repeat.id, again.id);
 
+        // Just before the change (a little slack for the server's clock).
+        let before_edit = Utc::now() - Duration::seconds(2);
         let edited = client
             .posts()
             .update(
@@ -92,6 +94,23 @@ async fn live_schedules_finds_edits_cancels_and_deletes_a_post() {
             )
             .await?;
         assert_eq!(edited.parts[0].text, "SDK live test, edited");
+        assert!(edited.updated_at >= before_edit, "{}", edited.updated_at);
+
+        // The change shows up in a list of what changed since just before it.
+        let changed: Vec<socialmcp::Post> = client
+            .posts()
+            .list_all(PostListParams::new().updated_since(before_edit))
+            .try_collect()
+            .await?;
+        assert!(
+            changed.iter().any(|p| p.id == created.id),
+            "{:?}",
+            changed.iter().map(|p| &p.id).collect::<Vec<_>>()
+        );
+        assert!(changed.iter().all(|p| p.updated_at >= before_edit));
+        assert!(changed
+            .windows(2)
+            .all(|w| w[0].updated_at <= w[1].updated_at));
 
         let found: Vec<String> = client
             .posts()

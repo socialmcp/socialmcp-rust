@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -22,6 +23,9 @@ use crate::types::{
 
 /// Images up to this size go straight to `POST /media`; anything larger goes through an upload link.
 const IMAGE_LIMIT: u64 = 5 * 1024 * 1024;
+/// Default timeout for each video part (up to 16 MB) and for completing the upload: slow uplinks
+/// need minutes.
+const PART_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 macro_rules! resource {
     ($(#[$meta:meta])* $name:ident) => {
@@ -262,6 +266,7 @@ impl Posts<'_> {
             .query("to", params.to.as_ref().map(iso))
             .query("status", status)
             .query("limit", params.limit)
+            .query("updatedSince", params.updated_since.as_ref().map(iso))
             .query("cursor", params.cursor);
         self.client.send(req).await
     }
@@ -380,6 +385,26 @@ impl Uploads<'_> {
     }
 }
 
+/// The content type to send: the one given, unless it's empty or generic, else from the name.
+fn content_type_for(given: Option<&str>, name: &str) -> String {
+    match given.map(str::trim) {
+        Some(t)
+            if !t.is_empty()
+                && !t.eq_ignore_ascii_case("application/octet-stream")
+                && !t.eq_ignore_ascii_case("binary/octet-stream") =>
+        {
+            t.to_owned()
+        }
+        _ => type_from_name(name).to_owned(),
+    }
+}
+
+fn empty_file(name: &str) -> Error {
+    Error::InvalidInput(format!(
+        "{name} is empty (0 bytes): there is nothing to upload"
+    ))
+}
+
 fn type_from_name(name: &str) -> &'static str {
     let ext = name
         .rsplit_once('.')
@@ -431,16 +456,16 @@ impl MediaResource<'_> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "file".to_owned())
         });
-        let content_type = opts
-            .content_type
-            .clone()
-            .unwrap_or_else(|| type_from_name(&name).to_owned());
+        if size == 0 {
+            return Err(empty_file(&name));
+        }
+        let content_type = content_type_for(opts.content_type.as_deref(), &name);
         if !content_type.starts_with("video/") && size <= IMAGE_LIMIT {
             let bytes = Bytes::from(tokio::fs::read(path).await?);
-            return self.send_image(bytes, name, content_type, opts.alt).await;
+            return self.send_image(bytes, name, content_type, &opts).await;
         }
         let owned = path.to_path_buf();
-        self.send_in_parts(size, opts.alt, |offset, len| Body::File {
+        self.send_in_parts(size, &opts, |offset, len| Body::File {
             path: owned.clone(),
             offset,
             len,
@@ -458,15 +483,15 @@ impl MediaResource<'_> {
     ) -> Result<Media> {
         let bytes = bytes.into();
         let name = opts.filename.clone().unwrap_or_else(|| "file".to_owned());
-        let content_type = opts
-            .content_type
-            .clone()
-            .unwrap_or_else(|| type_from_name(&name).to_owned());
         let size = bytes.len() as u64;
-        if !content_type.starts_with("video/") && size <= IMAGE_LIMIT {
-            return self.send_image(bytes, name, content_type, opts.alt).await;
+        if size == 0 {
+            return Err(empty_file(&name));
         }
-        self.send_in_parts(size, opts.alt, |offset, len| {
+        let content_type = content_type_for(opts.content_type.as_deref(), &name);
+        if !content_type.starts_with("video/") && size <= IMAGE_LIMIT {
+            return self.send_image(bytes, name, content_type, &opts).await;
+        }
+        self.send_in_parts(size, &opts, |offset, len| {
             Body::Bytes(bytes.slice(offset as usize..(offset + len) as usize))
         })
         .await
@@ -477,15 +502,19 @@ impl MediaResource<'_> {
         file: Bytes,
         filename: String,
         content_type: String,
-        alt: Option<String>,
+        opts: &UploadOptions,
     ) -> Result<Media> {
         let body = Body::Multipart {
             file,
             filename,
             content_type,
-            alt,
+            alt: opts.alt.clone(),
         };
-        self.client
+        let client = match opts.timeout {
+            Some(t) => self.client.with_timeout(t),
+            None => self.client.clone(),
+        };
+        client
             .send(Request::new(Method::POST, "/media").body(body))
             .await
     }
@@ -493,14 +522,27 @@ impl MediaResource<'_> {
     async fn send_in_parts(
         &self,
         size: u64,
-        alt: Option<String>,
+        opts: &UploadOptions,
         part: impl Fn(u64, u64) -> Body,
     ) -> Result<Media> {
-        let up = self
-            .client
+        let client = match opts.timeout {
+            Some(t) => self.client.with_timeout(t),
+            None => self.client.clone(),
+        };
+        let up = client
             .uploads()
-            .create(UploadCreateParams { size, alt })
+            .create(UploadCreateParams {
+                size,
+                alt: opts.alt.clone(),
+            })
             .await?;
+        // Sending a part takes as long as the connection needs: unless a timeout was set for this
+        // upload, each part (and complete, which puts the video together) gets 10 minutes, or the
+        // client's timeout if longer.
+        let client = match opts.timeout {
+            Some(_) => client,
+            None => client.with_timeout(client.timeout().max(PART_TIMEOUT)),
+        };
         // Check the link fits the file before sending anything: every part partSize bytes, the
         // last one smaller.
         let expected = size
@@ -519,14 +561,13 @@ impl MediaResource<'_> {
         for n in 1..=up.parts {
             let offset = (n - 1) * up.part_size;
             let len = up.part_size.min(size.saturating_sub(offset));
-            let _: IgnoredAny = self
-                .client
+            let _: IgnoredAny = client
                 .send(
                     Request::link(Method::PUT, format!("{base}/parts/{n}")).body(part(offset, len)),
                 )
                 .await?;
         }
-        self.client
+        client
             .send(Request::link(Method::POST, format!("{base}/complete")))
             .await
     }

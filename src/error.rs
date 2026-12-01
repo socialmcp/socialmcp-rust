@@ -71,6 +71,10 @@ pub enum Error {
     #[error("could not read the file to upload: {0}")]
     Io(#[from] std::io::Error),
 
+    /// What you asked for can't be sent, e.g. an empty file to upload. Nothing was sent.
+    #[error("{0}")]
+    InvalidInput(String),
+
     /// The API's answer can't be right, e.g. an upload link whose parts don't fit the file.
     #[error("unexpected answer from the API: {0}")]
     InvalidResponse(String),
@@ -122,6 +126,8 @@ pub enum ErrorKind {
     Config,
     /// File read failed.
     Io,
+    /// Nothing sent: the input can't be sent.
+    InvalidInput,
     /// Unreadable success body.
     Decode,
     /// An answer that can't be right.
@@ -150,6 +156,7 @@ impl Error {
             Error::Timeout { .. } => ErrorKind::Timeout,
             Error::Config(_) => ErrorKind::Config,
             Error::Io(_) => ErrorKind::Io,
+            Error::InvalidInput(_) => ErrorKind::InvalidInput,
             Error::Decode { .. } => ErrorKind::Decode,
             Error::InvalidResponse(_) => ErrorKind::InvalidResponse,
         }

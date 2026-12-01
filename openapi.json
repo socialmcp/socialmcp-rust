@@ -808,6 +808,10 @@
               "null"
             ]
           },
+          "updatedAt": {
+            "type": "string",
+            "description": "The last time anything about the post changed: edited, moved, or a network\u2019s result (published, failed\u2026). See updatedSince on GET /posts."
+          },
           "createdVia": {
             "type": "string",
             "enum": [
@@ -845,6 +849,7 @@
           "slotAt",
           "splitFrom",
           "publishedAt",
+          "updatedAt",
           "createdVia",
           "createdByAgent",
           "needsApproval",
@@ -2424,7 +2429,7 @@
           "Posts"
         ],
         "summary": "List posts",
-        "description": "Newest first; with from (a calendar range), earliest first. Pass nextCursor back as cursor for the next page.",
+        "description": "Newest first; with from (a calendar range), earliest first; with updatedSince, the least recently changed first (to catch every post that was published, failed or changed since you last looked). Pass nextCursor back as cursor for the next page.",
         "parameters": [
           {
             "schema": {
@@ -2442,6 +2447,17 @@
             },
             "required": false,
             "name": "to",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Only posts changed at or after this time, least recently changed first. Use the updatedAt of the last post you saw."
+            },
+            "required": false,
+            "description": "Only posts changed at or after this time, least recently changed first. Use the updatedAt of the last post you saw.",
+            "name": "updatedSince",
             "in": "query"
           },
           {

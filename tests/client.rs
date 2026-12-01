@@ -122,6 +122,47 @@ async fn never_shows_the_key_in_debug_output() {
 }
 
 #[tokio::test]
+async fn sends_empty_account_and_network_lists_instead_of_dropping_them() {
+    let (api, client) = setup().await;
+    api.on("POST", "/api/v1/posts", |_| {
+        Reply::error(422, "no_targets", "No accounts")
+    });
+    api.on("PUT", "/api/v1/posting-times", |_| {
+        Reply::error(422, "no_accounts", "No accounts")
+    });
+    client
+        .posts()
+        .create(
+            PostCreateParams::new()
+                .text("Hi")
+                .networks([])
+                .accounts(Vec::<String>::new()),
+        )
+        .await
+        .unwrap_err();
+    client
+        .posting_times()
+        .set(SetPostingTimesParams {
+            times: vec![],
+            accounts: Some(vec![]),
+        })
+        .await
+        .unwrap_err();
+    // Left unset, they are left out ("everywhere").
+    client
+        .posts()
+        .create(PostCreateParams::new().text("Hi"))
+        .await
+        .unwrap_err();
+    let seen = api.seen();
+    let body = |i: usize| seen[i].json.clone().unwrap();
+    assert_eq!(body(0)["networks"], json!([]));
+    assert_eq!(body(0)["accounts"], json!([]));
+    assert_eq!(body(1), json!({ "times": [], "accounts": [] }));
+    assert!(body(2).get("networks").is_none() && body(2).get("accounts").is_none());
+}
+
+#[tokio::test]
 async fn sends_default_headers() {
     let api = FakeApi::start().await;
     api.on("GET", "/api/v1/settings", |_| Reply::ok(settings("UTC")));
@@ -485,6 +526,10 @@ async fn reads_camel_case_responses_and_keeps_unknown_fields() {
     assert_eq!(p.status.to_string(), "some_new_status");
     assert_eq!(p.created_via, socialmcp::CreatedVia::Cli);
     assert_eq!(
+        p.updated_at,
+        Utc.with_ymd_and_hms(2029, 12, 1, 8, 0, 0).unwrap()
+    );
+    assert_eq!(
         p.slot_at,
         Some(Utc.with_ymd_and_hms(2030, 1, 1, 9, 0, 0).unwrap())
     );
@@ -569,6 +614,48 @@ async fn list_sends_filters_and_list_all_follows_next_cursor() {
         api.seen()[2].query,
         "from=2030-01-01T00%3A00%3A00.000Z&to=2030-02-01T00%3A00%3A00.000Z&cursor=c2"
     );
+}
+
+#[tokio::test]
+async fn lists_posts_changed_since_a_time_and_list_all_keeps_asking_for_them() {
+    let (api, client) = setup().await;
+    api.on("GET", "/api/v1/posts", |s| match s.query_param("cursor").as_deref() {
+        None => Reply::ok(json!({ "posts": [post(json!({ "id": "a", "status": "published", "updatedAt": "2030-01-01T10:00:00.000Z" }))], "nextCursor": "c2" })),
+        Some("c2") => Reply::ok(json!({ "posts": [post(json!({ "id": "b", "status": "failed", "updatedAt": "2030-01-01T11:00:00.000Z" }))], "nextCursor": null })),
+        Some(_) => Reply::error(400, "bad_cursor", "Bad cursor"),
+    });
+    let since = Utc.with_ymd_and_hms(2030, 1, 1, 9, 30, 0).unwrap();
+    let posts: Vec<socialmcp::Post> = client
+        .posts()
+        .list_all(
+            PostListParams::new()
+                .updated_since(since)
+                .status([PostStatus::Published, PostStatus::Failed]),
+        )
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        posts
+            .iter()
+            .map(|p| (p.id.as_str(), p.updated_at))
+            .collect::<Vec<_>>(),
+        [
+            ("a", Utc.with_ymd_and_hms(2030, 1, 1, 10, 0, 0).unwrap()),
+            ("b", Utc.with_ymd_and_hms(2030, 1, 1, 11, 0, 0).unwrap())
+        ]
+    );
+    let seen = api.seen();
+    assert_eq!(seen.len(), 2);
+    for s in &seen {
+        assert_eq!(
+            s.query_param("updatedSince").as_deref(),
+            Some("2030-01-01T09:30:00.000Z"),
+            "{}",
+            s.query
+        );
+    }
+    assert_eq!(seen[1].query_param("cursor").as_deref(), Some("c2"));
 }
 
 #[tokio::test]
@@ -678,6 +765,33 @@ async fn maps_every_status_to_its_kind_and_copes_with_a_body_that_is_not_json() 
     assert!(err.is_not_found());
     assert_eq!(err.code(), Some("unknown"));
     assert!(matches!(&err, Error::Api { message, .. } if message == "Not here"));
+}
+
+#[tokio::test]
+async fn a_success_body_that_is_not_json_or_lacks_its_list_is_an_error_and_is_not_retried() {
+    let (api, client) = setup().await;
+    api.on("GET", "/api/v1/me", |_| Reply::Raw {
+        status: 200,
+        content_type: "text/html",
+        body: "<html>Maintenance</html>".into(),
+    });
+    api.on("GET", "/api/v1/accounts", |_| Reply::ok(json!({})));
+    api.on("GET", "/api/v1/networks", |_| {
+        Reply::ok(json!({ "networks": "x" }))
+    });
+    let err = client.me().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Decode, "{err:?}");
+    assert!(!err.is_api() && err.status().is_none());
+    assert!(matches!(&err, Error::Decode { body, .. } if body.contains("Maintenance")));
+    assert_eq!(
+        client.accounts().list().await.unwrap_err().kind(),
+        ErrorKind::Decode
+    );
+    assert_eq!(
+        client.networks().list().await.unwrap_err().kind(),
+        ErrorKind::Decode
+    );
+    assert_eq!(api.seen().len(), 3, "none of them retried");
 }
 
 #[tokio::test]
@@ -808,6 +922,44 @@ async fn times_out() {
         .unwrap_err();
     assert!(err.is_timeout() && err.is_connection(), "{err:?}");
     assert!(matches!(err, Error::Timeout { after, .. } if after == Duration::from_millis(100)));
+}
+
+#[tokio::test]
+async fn the_timeout_covers_reading_the_body() {
+    // A server that sends the headers at once, then never finishes the body.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{\"user\":")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+    let client = Client::builder()
+        .api_key("k")
+        .base_url(url)
+        .timeout(Duration::from_millis(300))
+        .max_retries(0)
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let err = client.me().await.unwrap_err();
+    assert!(err.is_timeout(), "{err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -1048,4 +1200,160 @@ async fn reports_a_file_that_is_not_there() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Io);
     assert!(api.seen().is_empty());
+}
+
+#[tokio::test]
+async fn refuses_an_empty_file_before_sending_anything() {
+    let (api, client) = setup().await;
+    let (_dir, path) = temp_file("empty.mp4", &[]);
+    let err = client
+        .media()
+        .upload(&path, UploadOptions::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert!(err.to_string().contains("empty.mp4 is empty"), "{err}");
+    let err = client
+        .media()
+        .upload_bytes(Vec::new(), UploadOptions::new().filename("logo.png"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+    assert!(api.seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_generic_content_type_goes_by_the_file_name_and_a_video_type_wins() {
+    let (api, client) = setup().await;
+    let origin = api.origin.clone();
+    api.on("POST", "/api/v1/uploads", move |s| {
+        let size = s.json.as_ref().unwrap()["size"].as_u64().unwrap();
+        Reply::json(201, json!({ "id": "upl_g", "mediaId": "med_g", "size": size, "partSize": 1024, "parts": 1, "uploadUrl": format!("{origin}/u/upl_g"), "expiresAt": "2030-01-02T00:00:00.000Z" }))
+    });
+    api.on("PUT", "/u/upl_g/parts/1", |_| Reply::ok(json!({})));
+    api.on("POST", "/u/upl_g/complete", |_| {
+        Reply::ok(media("med_g", "video/mp4", 3, None))
+    });
+    api.on("POST", "/api/v1/media", |_| {
+        Reply::json(201, media("med_i", "image/png", 3, None))
+    });
+
+    // A generic type on a .mp4 goes as a video.
+    for generic in ["application/octet-stream", "binary/octet-stream", ""] {
+        let m = client
+            .media()
+            .upload_bytes(
+                vec![1u8, 2, 3],
+                UploadOptions::new()
+                    .filename("clip.mp4")
+                    .content_type(generic),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m.id, "med_g", "{generic:?}");
+    }
+    // A generic type on a .png goes as an image, sent with the type from its name.
+    let m = client
+        .media()
+        .upload_bytes(
+            vec![1u8, 2, 3],
+            UploadOptions::new()
+                .filename("logo.png")
+                .content_type("application/octet-stream"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m.id, "med_i");
+    let image = api
+        .seen()
+        .into_iter()
+        .find(|s| s.path == "/api/v1/media")
+        .unwrap();
+    let text = String::from_utf8_lossy(&image.body).to_lowercase();
+    assert!(text.contains("content-type: image/png"), "{text}");
+    // An explicit video type wins over the name.
+    let m = client
+        .media()
+        .upload_bytes(
+            vec![1u8, 2, 3],
+            UploadOptions::new()
+                .filename("frame.png")
+                .content_type("video/mp4"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m.id, "med_g");
+    let uploads = api
+        .seen()
+        .iter()
+        .filter(|s| s.path == "/api/v1/uploads")
+        .count();
+    assert_eq!(uploads, 4);
+}
+
+#[tokio::test]
+async fn video_parts_get_more_time_than_the_client_timeout_unless_the_upload_sets_one() {
+    let api = FakeApi::start().await;
+    let origin = api.origin.clone();
+    api.on("POST", "/api/v1/uploads", move |_| {
+        Reply::json(201, json!({ "id": "upl_s", "mediaId": "med_s", "size": 3, "partSize": 3, "parts": 1, "uploadUrl": format!("{origin}/u/upl_s"), "expiresAt": "2030-01-02T00:00:00.000Z" }))
+    });
+    // A slow connection: each part and complete take longer than the client's timeout.
+    api.on("PUT", "/u/upl_s/parts/1", |_| {
+        Reply::After(Duration::from_millis(600), Box::new(Reply::ok(json!({}))))
+    });
+    api.on("POST", "/u/upl_s/complete", |_| {
+        Reply::After(
+            Duration::from_millis(600),
+            Box::new(Reply::ok(media("med_s", "video/mp4", 3, None))),
+        )
+    });
+    let client = Client::builder()
+        .api_key("smcp_test")
+        .base_url(api.url.clone())
+        .timeout(Duration::from_millis(250))
+        .max_retries(0)
+        .build()
+        .unwrap();
+    let opts = UploadOptions::new().content_type("video/mp4");
+    let m = client
+        .media()
+        .upload_bytes(vec![1u8, 2, 3], opts.clone())
+        .await
+        .unwrap();
+    assert_eq!(m.id, "med_s");
+
+    // A timeout set for this upload is kept, parts included.
+    let err = client
+        .media()
+        .upload_bytes(vec![1u8, 2, 3], opts.timeout(Duration::from_millis(250)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Timeout { after, .. } if after == Duration::from_millis(250)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn never_shows_an_upload_link_in_debug_output() {
+    let (api, client) = setup().await;
+    api.on("POST", "/api/v1/uploads", |_| {
+        Reply::json(201, json!({ "id": "upl_1", "mediaId": "med_1", "size": 3, "partSize": 3, "parts": 1, "uploadUrl": "https://up.example/u/upl_1?sig=secret", "expiresAt": "2030-01-02T00:00:00.000Z" }))
+    });
+    let up = client
+        .uploads()
+        .create(socialmcp::UploadCreateParams { size: 3, alt: None })
+        .await
+        .unwrap();
+    assert_eq!(up.upload_url, "https://up.example/u/upl_1?sig=secret");
+    let debug = format!("{up:?} {up:#?}");
+    assert!(
+        !debug.contains("secret") && !debug.contains("up.example"),
+        "{debug}"
+    );
+    assert!(
+        debug.contains("upl_1") && debug.contains("redacted"),
+        "{debug}"
+    );
 }

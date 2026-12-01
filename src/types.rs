@@ -780,6 +780,9 @@ pub struct PostListParams {
     pub status: Vec<PostStatus>,
     /// Posts per page, 1–500.
     pub limit: Option<u32>,
+    /// Only posts changed at or after this time, least recently changed first. Use the
+    /// `updated_at` of the last post you saw.
+    pub updated_since: Option<DateTime<Utc>>,
     /// `next_cursor` from the page before.
     pub cursor: Option<String>,
 }
@@ -811,6 +814,13 @@ impl PostListParams {
     /// Posts per page, 1–500.
     pub fn limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);
+        self
+    }
+
+    /// Only posts changed (published, failed, edited…) at or after this time, least recently
+    /// changed first. Use the `updated_at` of the last post you saw.
+    pub fn updated_since(mut self, since: impl Into<DateTime<Utc>>) -> Self {
+        self.updated_since = Some(since.into());
         self
     }
 
@@ -893,6 +903,9 @@ pub struct Post {
     pub split_from: Option<String>,
     /// When it went out.
     pub published_at: Option<DateTime<Utc>>,
+    /// The last time anything about it changed: edited, moved, or a network's result (published,
+    /// failed…). Pass it to [`PostListParams::updated_since`] to pick up from there.
+    pub updated_at: DateTime<Utc>,
     /// How it was made.
     pub created_via: CreatedVia,
     /// The agent that made it, if one did.
@@ -1000,7 +1013,7 @@ pub struct Media {
 
 /// A started upload. Most people want [`MediaResource::upload`](crate::resources::MediaResource::upload),
 /// which does the whole thing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Upload {
@@ -1018,6 +1031,21 @@ pub struct Upload {
     pub upload_url: String,
     /// When the link stops working.
     pub expires_at: DateTime<Utc>,
+}
+
+/// The upload link is a permission (anyone holding it can send the file), so it isn't shown.
+impl std::fmt::Debug for Upload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Upload")
+            .field("id", &self.id)
+            .field("media_id", &self.media_id)
+            .field("size", &self.size)
+            .field("part_size", &self.part_size)
+            .field("parts", &self.parts)
+            .field("upload_url", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Who you are.
@@ -1172,8 +1200,14 @@ pub struct UploadOptions {
     pub alt: Option<String>,
     /// Defaults to the file's name.
     pub filename: Option<String>,
-    /// Defaults from the file name (jpg, png, webp, gif, mp4, mov).
+    /// Defaults from the file name (jpg, png, webp, gif, mp4, mov). A `video/…` type sends the
+    /// file as a video whatever its name; a generic one (`application/octet-stream`) goes by the
+    /// name.
     pub content_type: Option<String>,
+    /// How long each request of this upload may take. Unless you set it, sending each video part
+    /// and completing the upload get 10 minutes (or the client's timeout, if longer), as slow
+    /// connections need them.
+    pub timeout: Option<std::time::Duration>,
 }
 
 impl UploadOptions {
@@ -1197,6 +1231,20 @@ impl UploadOptions {
     /// The content type, e.g. `video/mp4`.
     pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// How long each request of this upload may take, parts included.
+    ///
+    /// # Panics
+    ///
+    /// If `timeout` is zero, which would make every request time out at once.
+    pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        assert!(
+            !timeout.is_zero(),
+            "socialmcp: the timeout can't be zero: every request would time out at once"
+        );
+        self.timeout = Some(timeout);
         self
     }
 }
