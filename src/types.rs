@@ -1,7 +1,8 @@
 //! Request and response types for the SocialMCP REST API.
 //!
 //! Field names are snake_case in Rust and camelCase on the wire. Responses tolerate fields this
-//! version doesn't know: most response types keep them in `extra`, and enums fall back to `Unknown`.
+//! version doesn't know: most response types keep them in `extra`. Enums fall back to
+//! `Unknown(value)`, which keeps the value as the API sent it and sends it back unchanged.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -19,20 +20,21 @@ macro_rules! string_enum {
         $name:ident { $( $(#[$vmeta:meta])* $variant:ident = $s:literal ),+ $(,)? }
     ) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
         #[non_exhaustive]
         pub enum $name {
             $( $(#[$vmeta])* $variant, )+
-            /// A value this version of the SDK doesn't know yet.
-            Unknown,
+            /// A value this version of the SDK doesn't know yet, as the API sent it. It is sent back
+            /// unchanged.
+            Unknown(String),
         }
 
         impl $name {
             /// The value as it is sent on the wire.
-            pub fn as_str(&self) -> &'static str {
+            pub fn as_str(&self) -> &str {
                 match self {
                     $( Self::$variant => $s, )+
-                    Self::Unknown => "unknown",
+                    Self::Unknown(s) => s,
                 }
             }
         }
@@ -54,7 +56,7 @@ macro_rules! string_enum {
                 let s = String::deserialize(d)?;
                 Ok(match s.as_str() {
                     $( $s => Self::$variant, )+
-                    _ => Self::Unknown,
+                    _ => Self::Unknown(s),
                 })
             }
         }

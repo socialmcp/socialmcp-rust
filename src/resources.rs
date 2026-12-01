@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::client::{enc, Body, Client, Request};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::types::{
     iso, Account, AccountUpdate, CreatedPost, DeletedPost, Link, Media, MediaCreateParams, Network,
     NetworkInfo, OpenPostingTime, Post, PostCreateParams, PostListParams, PostPage,
@@ -310,7 +310,8 @@ impl Posts<'_> {
                     })
                     .await?;
                 s.buffer.extend(page.posts);
-                s.next = page.next_cursor.map(Some);
+                // No cursor, or an empty one, means this was the last page.
+                s.next = page.next_cursor.filter(|c| !c.is_empty()).map(Some);
             }
         })
         .boxed()
@@ -500,6 +501,20 @@ impl MediaResource<'_> {
             .uploads()
             .create(UploadCreateParams { size, alt })
             .await?;
+        // Check the link fits the file before sending anything: every part partSize bytes, the
+        // last one smaller.
+        let expected = size
+            .checked_div(up.part_size)
+            .map(|full| full + u64::from(size % up.part_size != 0));
+        if up.size != size || expected != Some(up.parts) {
+            return Err(Error::InvalidResponse(format!(
+                "the upload link wants {} parts of {} bytes for {} bytes, but the file is {size} bytes{}",
+                up.parts,
+                up.part_size,
+                up.size,
+                expected.map(|n| format!(" ({n} parts)")).unwrap_or_default()
+            )));
+        }
         let base = up.upload_url.trim_end_matches('/');
         for n in 1..=up.parts {
             let offset = (n - 1) * up.part_size;

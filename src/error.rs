@@ -71,6 +71,10 @@ pub enum Error {
     #[error("could not read the file to upload: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The API's answer can't be right, e.g. an upload link whose parts don't fit the file.
+    #[error("unexpected answer from the API: {0}")]
+    InvalidResponse(String),
+
     /// The API answered with a success status but a body this version can't read.
     #[error("could not read the API's answer: {source}")]
     Decode {
@@ -120,6 +124,8 @@ pub enum ErrorKind {
     Io,
     /// Unreadable success body.
     Decode,
+    /// An answer that can't be right.
+    InvalidResponse,
 }
 
 impl Error {
@@ -145,6 +151,7 @@ impl Error {
             Error::Config(_) => ErrorKind::Config,
             Error::Io(_) => ErrorKind::Io,
             Error::Decode { .. } => ErrorKind::Decode,
+            Error::InvalidResponse(_) => ErrorKind::InvalidResponse,
         }
     }
 

@@ -254,6 +254,8 @@ match client.posts().create(PostCreateParams::new().text(long_text).networks([Ne
 
 `Error::Api` also carries the HTTP `status` and the response `headers`.
 
+Enum values this version doesn't know yet arrive as `Unknown(value)`, e.g. `Network::Unknown("youtube".into())`, and are sent back unchanged.
+
 ## Retries
 
 Network errors, timeouts and 5xx answers are retried twice with backoff, honouring `Retry-After`. `posts().create` sends an idempotency key, so a retry never posts twice; set your own `idempotency_key` to make your own retries safe too. Posting limits (429) are not retried.
@@ -266,7 +268,7 @@ use std::time::Duration;
 let client = socialmcp::Client::builder()
     .api_key("smcp_...") // default: SOCIALMCP_API_KEY
     .base_url("https://getsocialmcp.com/api/v1") // default: SOCIALMCP_BASE_URL, then this
-    .timeout(Duration::from_secs(60))
+    .timeout(Duration::from_secs(60)) // per attempt; must be more than zero
     .max_retries(2)
     .build()?;
 

@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE,
+    USER_AGENT,
 };
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -123,7 +124,9 @@ impl ClientBuilder {
         self
     }
 
-    /// How long a request may take before it is abandoned. Default 60 seconds.
+    /// How long a request may take before it is abandoned. Default 60 seconds. Zero is refused by
+    /// [`build`](Self::build), as `std` refuses a zero socket timeout: leave a call without a
+    /// timeout by setting a long one.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -162,6 +165,11 @@ impl ClientBuilder {
             .to_owned();
         Url::parse(&base_url)
             .map_err(|e| Error::Config(format!("Invalid base URL {base_url:?}: {e}")))?;
+        if self.timeout == Some(Duration::ZERO) {
+            return Err(Error::Config(
+                "The timeout can't be zero: every request would time out at once".to_owned(),
+            ));
+        }
         let http = match self.http {
             Some(h) => h,
             None => reqwest::Client::builder()
@@ -216,7 +224,15 @@ impl Client {
     /// let me = client.with_timeout(Duration::from_secs(5)).with_max_retries(0).me().await?;
     /// # Ok(()) }
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `timeout` is zero, which would make every request time out at once.
     pub fn with_timeout(&self, timeout: Duration) -> Client {
+        assert!(
+            !timeout.is_zero(),
+            "socialmcp: the timeout can't be zero: every request would time out at once"
+        );
         Client {
             timeout,
             ..self.clone()
@@ -337,12 +353,26 @@ impl Client {
             .timeout(self.timeout)
             .header(ACCEPT, "application/json");
         // Upload links take no key and no extra headers: the link is the permission.
+        // Your default headers go first; the SDK's own replace any of the same name.
         if let Dest::Api(_) = req.dest {
-            rb = rb
-                .header(USER_AGENT, format!("socialmcp-rust/{VERSION}"))
-                .header("x-socialmcp-client", format!("rust/{VERSION}"))
-                .headers(self.inner.headers.clone())
-                .bearer_auth(&self.inner.api_key);
+            let mut headers = self.inner.headers.clone();
+            headers.insert(
+                USER_AGENT,
+                HeaderValue::from_static(concat!("socialmcp-rust/", env!("CARGO_PKG_VERSION"))),
+            );
+            headers.insert(
+                HeaderName::from_static("x-socialmcp-client"),
+                HeaderValue::from_static(concat!("rust/", env!("CARGO_PKG_VERSION"))),
+            );
+            let mut auth = HeaderValue::try_from(format!("Bearer {}", self.inner.api_key))
+                .map_err(|_| {
+                    Error::Config(
+                        "The API key has characters a header can't carry (a newline?)".to_owned(),
+                    )
+                })?;
+            auth.set_sensitive(true);
+            headers.insert(AUTHORIZATION, auth);
+            rb = rb.headers(headers);
         }
         rb = match &req.body {
             Body::None => rb,
@@ -353,9 +383,7 @@ impl Client {
                 .header(CONTENT_TYPE, "application/octet-stream")
                 .body(bytes.clone()),
             Body::File { path, offset, len } => {
-                let mut file = tokio::fs::File::open(path).await?;
-                file.seek(std::io::SeekFrom::Start(*offset)).await?;
-                let stream = tokio_util::io::ReaderStream::new(file.take(*len));
+                let stream = file_part(path, *offset, *len).await?;
                 rb.header(CONTENT_TYPE, "application/octet-stream")
                     .header(CONTENT_LENGTH, *len)
                     .body(reqwest::Body::wrap_stream(stream))
@@ -406,6 +434,24 @@ impl Client {
             }
         }
     }
+}
+
+/// How much of a file is read at a time while uploading it: big enough that a 1 GB video takes
+/// a few thousand reads, not a quarter of a million.
+const UPLOAD_CHUNK: usize = 256 * 1024;
+
+/// `len` bytes of the file at `path` from `offset`, as a stream of chunks read as they are sent.
+async fn file_part(
+    path: &std::path::Path,
+    offset: u64,
+    len: u64,
+) -> Result<tokio_util::io::ReaderStream<tokio::io::Take<tokio::fs::File>>> {
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    Ok(tokio_util::io::ReaderStream::with_capacity(
+        file.take(len),
+        UPLOAD_CHUNK,
+    ))
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
@@ -569,6 +615,27 @@ mod tests {
             let d = backoff(attempt).as_millis() as u64;
             assert!(d <= max && d >= max * 3 / 4, "attempt {attempt}: {d}");
         }
+    }
+
+    #[tokio::test]
+    async fn reads_upload_parts_from_disk_in_large_chunks() {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video.mp4");
+        let bytes: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let offset = 100;
+        let len = 600 * 1024;
+        let chunks: Vec<Bytes> = file_part(&path, offset, len)
+            .await
+            .unwrap()
+            .map(|c| c.unwrap())
+            .collect()
+            .await;
+        assert_eq!(chunks[0].len(), UPLOAD_CHUNK);
+        assert!(chunks.len() <= 3, "{} chunks", chunks.len());
+        let joined: Vec<u8> = chunks.concat();
+        assert_eq!(joined, bytes[offset as usize..(offset + len) as usize]);
     }
 
     #[test]

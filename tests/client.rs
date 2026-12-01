@@ -49,7 +49,11 @@ async fn sends_the_api_key_and_client_headers() {
     assert_eq!(me.user.id, "u1");
     assert_eq!(
         me.connectable_networks,
-        [Network::X, Network::Linkedin, Network::Unknown]
+        [
+            Network::X,
+            Network::Linkedin,
+            Network::Unknown("mastodon".into())
+        ]
     );
     assert_eq!(me.plan.limits["postsPerDay"], 5);
     assert_eq!(me.plan.extra["linkCredits"]["balance"], 0);
@@ -133,6 +137,40 @@ async fn sends_default_headers() {
         api.seen()[0].header("authorization"),
         Some("Bearer smcp_test")
     );
+}
+
+#[tokio::test]
+async fn its_own_headers_win_over_default_headers() {
+    let api = FakeApi::start().await;
+    api.on("GET", "/api/v1/settings", |_| Reply::ok(settings("UTC")));
+    let client = Client::builder()
+        .api_key("smcp_test")
+        .base_url(api.url.clone())
+        .default_header("user-agent".parse().unwrap(), "mine".parse().unwrap())
+        .default_header(
+            "x-socialmcp-client".parse().unwrap(),
+            "mine".parse().unwrap(),
+        )
+        .default_header(
+            "authorization".parse().unwrap(),
+            "Bearer other".parse().unwrap(),
+        )
+        .default_header("x-team".parse().unwrap(), "growth".parse().unwrap())
+        .build()
+        .unwrap();
+    client.settings().get().await.unwrap();
+    let seen = &api.seen()[0];
+    let all = |name: &str| -> Vec<String> {
+        seen.headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(all("user-agent"), [format!("socialmcp-rust/{VERSION}")]);
+    assert_eq!(all("x-socialmcp-client"), [format!("rust/{VERSION}")]);
+    assert_eq!(all("authorization"), ["Bearer smcp_test"]);
+    assert_eq!(all("x-team"), ["growth"]);
 }
 
 // ---- resources ----
@@ -442,7 +480,9 @@ async fn reads_camel_case_responses_and_keeps_unknown_fields() {
     });
     let p = client.posts().get("pst_1").await.unwrap();
     assert_eq!(p.kind, PostKind::Thread);
-    assert_eq!(p.status, PostStatus::Unknown);
+    assert_eq!(p.status, PostStatus::Unknown("some_new_status".into()));
+    assert_eq!(p.status.as_str(), "some_new_status");
+    assert_eq!(p.status.to_string(), "some_new_status");
     assert_eq!(p.created_via, socialmcp::CreatedVia::Cli);
     assert_eq!(
         p.slot_at,
@@ -451,11 +491,38 @@ async fn reads_camel_case_responses_and_keeps_unknown_fields() {
     assert_eq!(p.extra["brandNewField"]["a"], 1);
     let t = &p.targets[0];
     assert_eq!(
-        (t.account_id.as_str(), t.status, t.attempts),
-        ("acc_1", TargetStatus::Failed, 2)
+        (t.account_id.as_str(), &t.status, t.attempts),
+        ("acc_1", &TargetStatus::Failed, 2)
     );
     assert_eq!(t.parts[0].media_ids, ["med_1"]);
     assert_eq!(t.error.as_ref().unwrap().code, "x_rejected");
+}
+
+#[tokio::test]
+async fn sends_back_enum_values_it_does_not_know_unchanged() {
+    let (api, client) = setup().await;
+    api.on("GET", "/api/v1/settings", |_| {
+        let mut s = settings("UTC");
+        s["latePolicy"] = json!("12h");
+        s["defaultNetworks"] = json!(["x", "mastodon"]);
+        Reply::ok(s)
+    });
+    api.on("PATCH", "/api/v1/settings", |_| Reply::ok(settings("UTC")));
+    let current = client.settings().get().await.unwrap();
+    assert_eq!(current.late_policy, LatePolicy::Unknown("12h".into()));
+    client
+        .settings()
+        .update(SettingsUpdate {
+            late_policy: Some(current.late_policy.clone()),
+            default_networks: Some(current.default_networks.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        api.seen()[1].json,
+        Some(json!({ "latePolicy": "12h", "defaultNetworks": ["x", "mastodon"] }))
+    );
 }
 
 #[tokio::test]
@@ -514,6 +581,23 @@ async fn list_all_stops_at_the_first_error() {
     let mut stream = client.posts().list_all(PostListParams::new());
     assert_eq!(stream.try_next().await.unwrap().unwrap().id, "a");
     assert!(stream.try_next().await.unwrap_err().is_authentication());
+}
+
+#[tokio::test]
+async fn list_all_ends_on_an_empty_next_cursor() {
+    let (api, client) = setup().await;
+    api.on_times("GET", "/api/v1/posts", 1, |_| {
+        Reply::ok(json!({ "posts": [post(json!({ "id": "a" }))], "nextCursor": "" }))
+    });
+    let ids: Vec<String> = client
+        .posts()
+        .list_all(PostListParams::new())
+        .map_ok(|p| p.id)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(ids, ["a"]);
+    assert_eq!(api.seen().len(), 1);
 }
 
 // ---- errors ----
@@ -726,6 +810,23 @@ async fn times_out() {
     assert!(matches!(err, Error::Timeout { after, .. } if after == Duration::from_millis(100)));
 }
 
+#[test]
+fn refuses_a_zero_timeout() {
+    let err = Client::builder()
+        .api_key("k")
+        .timeout(Duration::ZERO)
+        .build()
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Config);
+    assert!(err.to_string().contains("timeout"), "{err}");
+
+    let client = Client::builder().api_key("k").build().unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.with_timeout(Duration::ZERO)
+    }));
+    assert!(panicked.is_err());
+}
+
 #[tokio::test]
 async fn reports_a_server_that_is_not_there() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -903,6 +1004,38 @@ async fn sends_video_bytes_in_parts_and_stops_when_a_part_keeps_failing() {
     assert_eq!(seen.len(), 3); // create, part 1, part 2 (a 410 isn't retried); no complete
     assert_eq!(&seen[1].body[..], &[1, 2, 3, 4]);
     assert_eq!(&seen[2].body[..], &[5, 6]);
+}
+
+#[tokio::test]
+async fn refuses_an_upload_link_whose_parts_do_not_fit_the_file() {
+    // (parts, partSize) the API might wrongly answer for a 25-byte file.
+    for (parts, part_size) in [(4u64, 10u64), (2, 10), (1, 0)] {
+        let (api, client) = setup().await;
+        let origin = api.origin.clone();
+        api.on("POST", "/api/v1/uploads", move |_| {
+            Reply::json(201, json!({ "id": "upl_9", "mediaId": "med_9", "size": 25, "partSize": part_size, "parts": parts, "uploadUrl": format!("{origin}/u/upl_9"), "expiresAt": "2030-01-02T00:00:00.000Z" }))
+        });
+        api.on_prefix("PUT", "/u/upl_9/parts/", |_| Reply::ok(json!({})));
+        api.on("POST", "/u/upl_9/complete", |_| {
+            Reply::ok(media("med_9", "video/mp4", 25, None))
+        });
+        let err = client
+            .media()
+            .upload_bytes(vec![0u8; 25], UploadOptions::new().filename("a.mp4"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::InvalidResponse,
+            "{parts}×{part_size}: {err}"
+        );
+        assert!(err.to_string().contains("parts"), "{err}");
+        assert_eq!(
+            api.seen().len(),
+            1,
+            "{parts}×{part_size}: nothing sent after create"
+        );
+    }
 }
 
 #[tokio::test]
