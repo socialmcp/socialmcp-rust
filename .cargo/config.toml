@@ -1,0 +1,4 @@
+# Pick dependency versions that still build on the crate's rust-version (MSRV), so the committed
+# Cargo.lock works on every toolchain CI tests. Older Cargo ignores this table.
+[resolver]
+incompatible-rust-versions = "fallback"

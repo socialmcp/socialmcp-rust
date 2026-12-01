@@ -1,0 +1,29 @@
+name: Spec sync
+
+# Weekly: if the live API spec changed, open a pull request with the new openapi.json.
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: curl -fsSL https://getsocialmcp.com/api/v1/openapi.json | jq --sort-keys . > openapi.json.new && jq --sort-keys . openapi.json > openapi.json.old
+      - id: diff
+        run: |
+          if cmp -s openapi.json.old openapi.json.new; then echo "changed=false" >> "$GITHUB_OUTPUT"; else mv openapi.json.new openapi.json; echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+          rm -f openapi.json.old openapi.json.new
+      - if: steps.diff.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: spec-sync
+          title: 'The API spec changed'
+          commit-message: 'Update openapi.json from the live API'
+          body: 'The live API spec changed. Update the SDK to match, then merge.'

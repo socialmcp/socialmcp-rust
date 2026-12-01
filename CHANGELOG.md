@@ -1,0 +1,5 @@
+# Changelog
+
+## 0.1.0
+
+First release: posts (create, list, get, update, cancel, retry, delete), media and video uploads, accounts, networks, posting slots, settings, login links. One `Error` type with status helpers, safe retries with idempotency keys, auto-paging as a `Stream`, videos streamed from disk.
