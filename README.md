@@ -144,6 +144,28 @@ let from_link = client
 
 `media().upload` takes a file path; `media().upload_bytes` takes bytes you already have in memory.
 
+### An X Article
+
+A long-form post with a title, written in Markdown: headings, bold, lists, quotes, code blocks, tables and images. Articles go to X only, on accounts with X Premium.
+
+```rust
+use socialmcp::{Article, Network, UploadOptions};
+
+let cover = client.media().upload("cover.png", UploadOptions::new()).await?;
+
+client
+    .posts()
+    .create(
+        PostCreateParams::new()
+            .article(Article::new("How we cut our build time in half").cover(cover.id)) // cover is optional
+            .text("## The problem\n\nOur CI took **22 minutes**.\n\n- Cache the dependencies\n- Split the test suite")
+            .networks([Network::X]),
+    )
+    .await?;
+```
+
+To put an uploaded image in the body, give it a line of its own: `![What it shows](<media id> "Caption")`. `accounts().list()` says which X accounts can publish Articles (`account.x.allows_articles`).
+
 ### A different version for each network
 
 ```rust

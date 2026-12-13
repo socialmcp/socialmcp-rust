@@ -139,12 +139,14 @@ string_enum! {
 }
 
 string_enum! {
-    /// A single post, or a thread of several parts.
+    /// A single post, a thread of several parts, or an X Article.
     PostKind {
         /// One part.
         Post = "post",
         /// Several parts posted as a chain.
         Thread = "thread",
+        /// An X Article: a long-form post with a title.
+        Article = "article",
     }
 }
 
@@ -301,6 +303,13 @@ pub struct NetworkInfo {
     pub threads: bool,
     /// Images per post (per part in a thread).
     pub max_images: u32,
+    /// Takes a PDF document in a post (LinkedIn shows it as a carousel).
+    #[serde(default)]
+    pub documents: bool,
+    /// Has Articles: long-form posts with a title, written in Markdown (X, for accounts with an X
+    /// subscription).
+    #[serde(default)]
+    pub articles: bool,
     /// Fields this version doesn't know yet.
     #[serde(flatten)]
     pub extra: Extra,
@@ -392,6 +401,9 @@ pub struct XAccountInfo {
     pub long_posts: XLongPosts,
     /// Whether X allows this account long posts, if known.
     pub allows_long_posts: Option<bool>,
+    /// Whether the account can publish X Articles (it has an X subscription).
+    #[serde(default)]
+    pub allows_articles: bool,
 }
 
 /// A connected social account.
@@ -479,16 +491,62 @@ pub struct SetPostingTimesResult {
     pub kept: u32,
 }
 
+/// Makes a part an X Article: a long-form post with a title, for X accounts with an X subscription.
+///
+/// The part's text is the body in Markdown: `#` and `##` headings, `**bold**`, `*italic*`,
+/// `~~strikethrough~~`, links, lists, `>` quotes, `---` dividers, code blocks, tables,
+/// `$$ LaTeX $$`, an uploaded image as `![description](mediaId "caption")` on its own line, and a
+/// link to a post on X on its own line to embed it. An Article is a single part. Other networks
+/// have no Articles: leave them out, or give them their own version in [`Overrides`].
+///
+/// ```
+/// use socialmcp::Article;
+///
+/// let article = Article::new("How we cut our build time in half").cover("med_cover");
+/// assert_eq!(article.cover.as_deref(), Some("med_cover"));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Article {
+    /// Up to 300 characters.
+    pub title: String,
+    /// The cover image: a media id from
+    /// [`Media::upload`](crate::resources::MediaResource::upload) or
+    /// [`Media::create`](crate::resources::MediaResource::create).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+}
+
+impl Article {
+    /// An Article with this title.
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            cover: None,
+        }
+    }
+
+    /// Its cover image, by media id.
+    pub fn cover(mut self, media_id: impl Into<String>) -> Self {
+        self.cover = Some(media_id.into());
+        self
+    }
+}
+
 /// One post in a thread (or the whole post, when it has one part).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Part {
-    /// The text.
+    /// The text. For an Article, its body in Markdown.
     pub text: String,
     /// Media ids from [`Media::upload`](crate::resources::MediaResource::upload) or
-    /// [`Media::create`](crate::resources::MediaResource::create): images, or one video.
+    /// [`Media::create`](crate::resources::MediaResource::create): images, or one video. For an
+    /// Article this is worked out for you: its cover and the images in its text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_ids: Vec<String>,
+    /// Publish this part as an X Article with this title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub article: Option<Article>,
 }
 
 impl Part {
@@ -497,7 +555,14 @@ impl Part {
         Self {
             text: text.into(),
             media_ids: Vec::new(),
+            article: None,
         }
+    }
+
+    /// Publish this part as an X Article with this title (the text is its body in Markdown).
+    pub fn article(mut self, article: Article) -> Self {
+        self.article = Some(article);
+        self
     }
 
     /// Attach images or a video by media id.
@@ -614,6 +679,9 @@ pub struct PostCreateParams {
     /// Shorthand for a single-part post.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// With `text`: publish it as an X Article with this title (the text is its body in Markdown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub article: Option<Article>,
     /// One item per post in a thread, on networks that take threads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parts: Option<Vec<Part>>,
@@ -653,6 +721,12 @@ impl PostCreateParams {
     /// A single-part post.
     pub fn text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
+        self
+    }
+
+    /// With `text`: publish it as an X Article with this title (the text is its body in Markdown).
+    pub fn article(mut self, article: Article) -> Self {
+        self.article = Some(article);
         self
     }
 
@@ -711,7 +785,8 @@ impl PostCreateParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostUpdateParams {
-    /// New text for a single-part post.
+    /// New text for a single-part post. An Article keeps its title and cover; to change those,
+    /// send `parts` with `article`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// New parts.
@@ -740,7 +815,7 @@ impl PostUpdateParams {
         Self::default()
     }
 
-    /// New text.
+    /// New text. An Article keeps its title and cover; to change those, send parts with an article.
     pub fn text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
         self
@@ -890,7 +965,7 @@ pub struct Post {
     pub id: String,
     /// Where it is in its life.
     pub status: PostStatus,
-    /// A post or a thread.
+    /// A post, a thread or an Article.
     pub kind: PostKind,
     /// Its parts.
     #[serde(default)]

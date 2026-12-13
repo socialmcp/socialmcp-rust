@@ -12,10 +12,10 @@ use common::{account, media, post, settings, FakeApi, Reply};
 use futures::TryStreamExt;
 use serde_json::json;
 use socialmcp::{
-    AccountUpdate, Client, Error, ErrorKind, LatePolicy, MediaCreateParams, Network, Overrides,
-    Part, PostCreateParams, PostKind, PostListParams, PostStatus, PostUpdateParams, PostingSlot,
-    PostingTime, SetPostingTimesParams, SettingsUpdate, TargetStatus, UploadOptions, Weekday,
-    XLongPosts, VERSION,
+    AccountUpdate, Article, Client, Error, ErrorKind, LatePolicy, MediaCreateParams, Network,
+    Overrides, Part, PostCreateParams, PostKind, PostListParams, PostStatus, PostUpdateParams,
+    PostingSlot, PostingTime, SetPostingTimesParams, SettingsUpdate, TargetStatus, UploadOptions,
+    Weekday, XLongPosts, VERSION,
 };
 
 async fn setup() -> (FakeApi, Client) {
@@ -541,6 +541,160 @@ async fn reads_camel_case_responses_and_keeps_unknown_fields() {
     );
     assert_eq!(t.parts[0].media_ids, ["med_1"]);
     assert_eq!(t.error.as_ref().unwrap().code, "x_rejected");
+}
+
+#[tokio::test]
+async fn publishes_an_x_article_with_the_title_and_cover_beside_the_markdown_text_and_on_the_part_when_editing(
+) {
+    let (api, client) = setup().await;
+    let body = "# Why\n\nIt was **slow**.";
+    let title = "How we cut our build time in half";
+    api.on("POST", "/api/v1/posts", move |_| {
+        Reply::json(
+            201,
+            post(json!({
+                "kind": "article",
+                "parts": [{
+                    "text": body,
+                    "mediaIds": ["med_cover"],
+                    "article": { "title": title, "cover": "med_cover" }
+                }],
+                "targets": [{
+                    "id": "tgt_1", "accountId": "acc_1", "network": "x", "account": "shipper",
+                    "status": "pending",
+                    "parts": [{ "text": body, "article": { "title": title, "cover": "med_cover" } }],
+                    "url": null, "error": null, "nextAttemptAt": null, "publishedAt": null
+                }]
+            })),
+        )
+    });
+    api.on("PATCH", "/api/v1/posts/pst_1", |_| {
+        Reply::ok(post(json!({
+            "kind": "article",
+            "parts": [{ "text": "Shorter.", "article": { "title": "A new title" } }]
+        })))
+    });
+
+    let created = client
+        .posts()
+        .create(
+            PostCreateParams::new()
+                .article(Article::new(title).cover("med_cover"))
+                .text(body)
+                .networks([Network::X])
+                .idempotency_key("k"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        api.seen()[0].json,
+        Some(json!({
+            "text": body,
+            "article": { "title": title, "cover": "med_cover" },
+            "networks": ["x"],
+            "idempotencyKey": "k"
+        }))
+    );
+    assert_eq!(created.kind, PostKind::Article);
+    assert_eq!(created.kind.as_str(), "article");
+    let article = created.parts[0].article.as_ref().unwrap();
+    assert_eq!(article.title, title);
+    assert_eq!(article.cover.as_deref(), Some("med_cover"));
+    assert_eq!(created.parts[0].media_ids, ["med_cover"]);
+    assert_eq!(
+        created.targets[0].parts[0].article,
+        Some(Article::new(title).cover("med_cover"))
+    );
+
+    // Editing: the title goes on the part, and a cover that isn't set is left out (not null).
+    let edited = client
+        .posts()
+        .update(
+            "pst_1",
+            PostUpdateParams::new()
+                .parts([Part::new("Shorter.").article(Article::new("A new title"))]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        api.seen()[1].json,
+        Some(json!({ "parts": [{ "text": "Shorter.", "article": { "title": "A new title" } }] }))
+    );
+    let article = edited.parts[0].article.as_ref().unwrap();
+    assert_eq!(article.title, "A new title");
+    assert_eq!(article.cover, None);
+}
+
+#[tokio::test]
+async fn sends_an_article_in_a_networks_own_version_and_plain_parts_carry_none() {
+    let (api, client) = setup().await;
+    api.on("POST", "/api/v1/posts", |_| {
+        Reply::json(201, post(json!({})))
+    });
+    let created = client
+        .posts()
+        .create(
+            PostCreateParams::new()
+                .text("We wrote up how we halved our build time.")
+                .overrides(Overrides {
+                    x: Some(vec![
+                        Part::new("## The problem").article(Article::new("Halving our build time"))
+                    ]),
+                    ..Default::default()
+                })
+                .idempotency_key("k"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        api.seen()[0].json,
+        Some(json!({
+            "text": "We wrote up how we halved our build time.",
+            "overrides": {
+                "x": [{ "text": "## The problem", "article": { "title": "Halving our build time" } }]
+            },
+            "idempotencyKey": "k"
+        }))
+    );
+    // An answer without `article` (a plain post, or an older server) still parses.
+    assert_eq!(created.kind, PostKind::Post);
+    assert_eq!(created.parts[0].article, None);
+}
+
+#[tokio::test]
+async fn reads_what_a_network_and_an_x_account_can_publish_and_copes_when_an_older_api_does_not_say(
+) {
+    let (api, client) = setup().await;
+    api.on("GET", "/api/v1/networks", |_| {
+        Reply::ok(json!({ "networks": [
+            { "id": "x", "name": "X", "characterLimit": 280, "threads": true, "maxImages": 4, "documents": false, "articles": true },
+            { "id": "linkedin", "name": "LinkedIn", "characterLimit": 3000, "threads": false, "maxImages": 9, "documents": true, "articles": false },
+            { "id": "bluesky", "name": "Bluesky", "characterLimit": 300, "threads": true, "maxImages": 4 }
+        ] }))
+    });
+    api.on("GET", "/api/v1/accounts", |_| {
+        let mut premium = account("acc_1");
+        premium["x"] = json!({ "subscription": "Premium", "longPosts": "auto", "allowsLongPosts": true, "allowsArticles": true });
+        Reply::ok(json!({ "accounts": [premium, account("acc_2")] }))
+    });
+
+    let networks = client.networks().list().await.unwrap();
+    assert_eq!(
+        networks
+            .iter()
+            .map(|n| (n.id.as_str(), n.articles, n.documents))
+            .collect::<Vec<_>>(),
+        [
+            ("x", true, false),
+            ("linkedin", false, true),
+            ("bluesky", false, false)
+        ]
+    );
+    assert!(networks.iter().all(|n| n.extra.is_empty()));
+
+    let accounts = client.accounts().list().await.unwrap();
+    assert!(accounts[0].x.as_ref().unwrap().allows_articles);
+    assert!(!accounts[1].x.as_ref().unwrap().allows_articles); // an older answer without the field
 }
 
 #[tokio::test]

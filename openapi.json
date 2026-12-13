@@ -53,6 +53,14 @@
           "maxImages": {
             "type": "integer",
             "description": "Images per post (per part in a thread)."
+          },
+          "documents": {
+            "type": "boolean",
+            "description": "Takes a PDF document in a post (LinkedIn shows it as a carousel)."
+          },
+          "articles": {
+            "type": "boolean",
+            "description": "Has Articles: long-form posts with a title, written in Markdown (X, for accounts with an X subscription)."
           }
         },
         "required": [
@@ -60,7 +68,9 @@
           "name",
           "characterLimit",
           "threads",
-          "maxImages"
+          "maxImages",
+          "documents",
+          "articles"
         ]
       },
       "Error": {
@@ -238,12 +248,17 @@
                   "boolean",
                   "null"
                 ]
+              },
+              "allowsArticles": {
+                "type": "boolean",
+                "description": "Whether the account can publish X Articles (it has an X subscription)."
               }
             },
             "required": [
               "subscription",
               "longPosts",
-              "allowsLongPosts"
+              "allowsLongPosts",
+              "allowsArticles"
             ]
           },
           "postingTimes": {
@@ -584,7 +599,7 @@
         "properties": {
           "text": {
             "type": "string",
-            "maxLength": 30000,
+            "maxLength": 200000,
             "example": "Shipping day. Here is what changed \ud83e\uddf5"
           },
           "mediaIds": {
@@ -592,13 +607,35 @@
             "items": {
               "type": "string"
             },
-            "maxItems": 10,
-            "description": "Ids from POST /media or POST /uploads: images, or one video. The limit depends on the destination."
+            "maxItems": 25,
+            "description": "Ids from POST /media or POST /uploads: images, or one video, or one PDF document (LinkedIn only, shown as a carousel). The limit depends on the destination. For an Article this is worked out for you: its cover and the images in its text."
+          },
+          "article": {
+            "$ref": "#/components/schemas/Article"
           }
         },
         "required": [
           "text"
         ]
+      },
+      "Article": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "example": "How we cut our build time in half"
+          },
+          "cover": {
+            "type": "string",
+            "description": "The cover image: an id from POST /media."
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "description": "Makes the part an X Article (long-form, for X accounts with an X subscription). The part\u2019s text is the body in Markdown: # and ## headings, **bold**, *italic*, ~~strikethrough~~, links, lists, > quotes, --- dividers, code blocks, tables, $$ LaTeX $$, an uploaded image as ![description](mediaId \"caption\") on its own line, and a link to a post on X on its own line to embed it. An Article is a single part. Other networks have no Articles: leave them out, or give them their own version in overrides."
       },
       "Target": {
         "type": "object",
@@ -776,7 +813,8 @@
             "type": "string",
             "enum": [
               "post",
-              "thread"
+              "thread",
+              "article"
             ]
           },
           "parts": {
@@ -861,8 +899,18 @@
         "properties": {
           "text": {
             "type": "string",
-            "maxLength": 30000,
+            "maxLength": 200000,
             "description": "Shorthand for a single-part post."
+          },
+          "article": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Article"
+              },
+              {
+                "description": "With text: publish it as an X Article with this title (the text is its body in Markdown)."
+              }
+            ]
           },
           "parts": {
             "type": "array",
@@ -1088,7 +1136,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "Alt text; for a PDF (application/pdf), the title LinkedIn shows above the document."
           },
           "durationSeconds": {
             "type": "number",
@@ -1142,7 +1191,7 @@
           },
           "mediaId": {
             "type": "string",
-            "description": "The id the video will have once the upload is complete."
+            "description": "The id the file will have once the upload is complete."
           },
           "size": {
             "type": "integer"
@@ -2617,7 +2666,8 @@
                 "properties": {
                   "text": {
                     "type": "string",
-                    "maxLength": 30000
+                    "maxLength": 200000,
+                    "description": "New text. An Article keeps its title and cover."
                   },
                   "parts": {
                     "type": "array",
@@ -3154,8 +3204,8 @@
         "tags": [
           "Media"
         ],
-        "summary": "Upload an image, or a video by link",
-        "description": "Images: JPG, PNG, WebP or GIF up to 5 MB, as multipart/form-data with `file` (and optional `alt`), or JSON with `url` (https) and optional `alt`. Videos (MP4 or MOV, up to 1 GB): JSON with `url`; to send a video file, use POST /uploads. Dropbox and Google Drive share links work as they are; a link that opens a web page is refused with `link_is_page`.",
+        "summary": "Upload an image or a PDF, or a video by link",
+        "description": "Images: JPG, PNG, WebP or GIF up to 5 MB, as multipart/form-data with `file` (and optional `alt`), or JSON with `url` (https) and optional `alt`. Videos (MP4 or MOV, up to 1 GB): JSON with `url`; to send a video file, use POST /uploads. PDF documents (for LinkedIn, which shows them as a carousel): `file` up to 20 MB, or `url` or POST /uploads up to 100 MB; `alt` is then the title LinkedIn shows above the document. Dropbox and Google Drive share links work as they are; a link that opens a web page is refused with `link_is_page`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3225,7 +3275,7 @@
             }
           },
           "415": {
-            "description": "Not an image or video we accept",
+            "description": "Not an image, video or PDF we accept",
             "content": {
               "application/json": {
                 "schema": {
@@ -3252,8 +3302,8 @@
         "tags": [
           "Media"
         ],
-        "summary": "Upload a video file",
-        "description": "For video files (MP4 or MOV, up to 1 GB). Gives a link to send the file to in parts: PUT each part to {uploadUrl}/parts/{n} (raw bytes, exactly partSize bytes except the last), in any order and again if one fails, then POST {uploadUrl}/complete, which returns the video (Media). The link works for 24 hours. Whether each network takes the video is checked when it is added to a post. A video no post uses within 7 days of uploading is deleted. Images (up to 5 MB) can be sent the same way. Upload links accept requests from any origin (no cookies; the link is the permission).",
+        "summary": "Upload a video or PDF file",
+        "description": "For video files (MP4 or MOV, up to 1 GB). Gives a link to send the file to in parts: PUT each part to {uploadUrl}/parts/{n} (raw bytes, exactly partSize bytes except the last), in any order and again if one fails, then POST {uploadUrl}/complete, which returns the video (Media). The link works for 24 hours. Whether each network takes the video is checked when it is added to a post. A video no post uses within 7 days of uploading is deleted. Images (up to 5 MB) and PDF documents (up to 100 MB, for LinkedIn) can be sent the same way. Upload links accept requests from any origin (no cookies; the link is the permission).",
         "requestBody": {
           "required": true,
           "content": {
@@ -3269,7 +3319,7 @@
                   "alt": {
                     "type": "string",
                     "maxLength": 1000,
-                    "description": "What the video shows, for people who can\u2019t see it."
+                    "description": "What the video shows, for people who can\u2019t see it. For a PDF: its title on LinkedIn."
                   }
                 },
                 "required": [
